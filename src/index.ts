@@ -28,38 +28,107 @@ app.use(
 )
 
 /**
- * Clean target URL and unwrap any recursive proxy layers, extracting leaked ref/origin.
+ * Unwrap recursive proxy layers while preserving exact raw query encoding (e.g. Google-Edge-Cache signatures).
  */
+function isAnimeInHost(host: string): boolean {
+	return (
+		host.includes('animein.net') ||
+		host.includes('kitasan.my.id') ||
+		host.includes('kdrive') ||
+		host.includes('iino.my.id')
+	)
+}
+
+function isVidriftHost(host: string): boolean {
+	return (
+		host.includes('vidrift.net') ||
+		host.includes('bigbang') ||
+		host.includes('milkyway.cymru') ||
+		host.includes('saltmeadow.link')
+	)
+}
+
+function isBlockedPrivateHost(host: string): boolean {
+	const h = host.toLowerCase().replace(/^\[|\]$/g, '')
+	if (h === 'localhost' || h === '::1' || h.endsWith('.local')) return true
+	const ipv4 = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
+	if (!ipv4) return false
+	const [a, b] = [Number(ipv4[1]), Number(ipv4[2])]
+	return (
+		a === 10 ||
+		a === 127 ||
+		a === 0 ||
+		(a === 169 && b === 254) ||
+		(a === 172 && b >= 16 && b <= 31) ||
+		(a === 192 && b === 168)
+	)
+}
+
+function isProxyWrapperUrl(raw: string): boolean {
+	try {
+		const u = new URL(raw.startsWith('http') ? raw : `https://dummy.local${raw.startsWith('/') ? '' : '/'}${raw}`)
+		const host = u.hostname.toLowerCase()
+		return (
+			host === 'proxy.nonton.blog' ||
+			u.pathname.endsWith('/api/proxy') ||
+			u.pathname.endsWith('/proxy')
+		)
+	} catch {
+		return raw.includes('proxy.nonton.blog') || raw.includes('/api/proxy')
+	}
+}
+
+function stripQueryParamsRaw(rawUrl: string, names: string[]): { url: string; extracted: Record<string, string> } {
+	const extracted: Record<string, string> = {}
+	const qIdx = rawUrl.indexOf('?')
+	if (qIdx < 0) return { url: rawUrl, extracted }
+
+	const hashIdx = rawUrl.indexOf('#', qIdx)
+	const base = rawUrl.slice(0, qIdx)
+	const query = hashIdx >= 0 ? rawUrl.slice(qIdx + 1, hashIdx) : rawUrl.slice(qIdx + 1)
+	const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : ''
+	const kept: string[] = []
+
+	for (const part of query.split('&')) {
+		if (!part) continue
+		const eqIdx = part.indexOf('=')
+		const key = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).toLowerCase()
+		const val = eqIdx >= 0 ? part.slice(eqIdx + 1) : ''
+		if (names.includes(key)) {
+			if (!extracted[key] && val) {
+				try {
+					extracted[key] = decodeURIComponent(val)
+				} catch {
+					extracted[key] = val
+				}
+			}
+		} else {
+			kept.push(part)
+		}
+	}
+
+	const rebuiltQuery = kept.length > 0 ? `?${kept.join('&')}` : ''
+	return { url: `${base}${rebuiltQuery}${hash}`, extracted }
+}
+
 function cleanTargetUrlAndExtractParams(targetUrl: string): {
 	cleanUrl: string
 	ref?: string
 	origin?: string
+	cookie?: string
 } {
 	let current = targetUrl.trim()
 	let extractedRef: string | undefined
 	let extractedOrigin: string | undefined
+	let extractedCookie: string | undefined
 
-	while (
-		current.includes('proxy.nonton.blog') ||
-		current.includes('/api/proxy')
-	) {
-		const mRef = current.match(/[?&](?:ref|referer)=([^&]+)/)
-		if (mRef && mRef[1] && !extractedRef) {
-			try {
-				extractedRef = decodeURIComponent(mRef[1])
-			} catch {
-				extractedRef = mRef[1]
-			}
-		}
-		const mOrig = current.match(/[?&]origin=([^&]+)/)
-		if (mOrig && mOrig[1] && !extractedOrigin) {
-			try {
-				extractedOrigin = decodeURIComponent(mOrig[1])
-			} catch {
-				extractedOrigin = mOrig[1]
-			}
-		}
-		const match = current.match(/[?&]url=([^&]+)/)
+	for (let depth = 0; depth < 5 && isProxyWrapperUrl(current); depth++) {
+		const { url: withoutProxyMeta, extracted } = stripQueryParamsRaw(current, ['ref', 'referer', 'origin', 'cookie'])
+		if (!extractedRef && (extracted.ref || extracted.referer)) extractedRef = extracted.ref || extracted.referer
+		if (!extractedOrigin && extracted.origin) extractedOrigin = extracted.origin
+		if (!extractedCookie && extracted.cookie) extractedCookie = extracted.cookie
+
+		const match = withoutProxyMeta.match(/[?&]url=([^&]+)/)
 		if (match && match[1]) {
 			try {
 				current = decodeURIComponent(match[1])
@@ -79,28 +148,29 @@ function cleanTargetUrlAndExtractParams(targetUrl: string): {
 		current = 'https://' + current
 	}
 
-	try {
-		const parsed = new URL(current)
-		if (!extractedRef) {
-			extractedRef = parsed.searchParams.get('ref') || parsed.searchParams.get('referer') || undefined
-		}
-		if (!extractedOrigin) {
-			extractedOrigin = parsed.searchParams.get('origin') || undefined
-		}
-
-		parsed.searchParams.delete('ref')
-		parsed.searchParams.delete('referer')
-		parsed.searchParams.delete('token')
-		parsed.searchParams.delete('origin')
-
-		current = parsed.toString()
-	} catch {}
+	// Only strip proxy metadata params if leaked unencoded; never re-serialize valid CDN params via URL.toString()
+	const { url: finalUrl, extracted } = stripQueryParamsRaw(current, ['ref', 'referer', 'origin'])
+	if (!extractedRef && (extracted.ref || extracted.referer)) extractedRef = extracted.ref || extracted.referer
+	if (!extractedOrigin && extracted.origin) extractedOrigin = extracted.origin
 
 	return {
-		cleanUrl: current,
+		cleanUrl: finalUrl,
 		ref: extractedRef,
-		origin: extractedOrigin
+		origin: extractedOrigin,
+		cookie: extractedCookie,
 	}
+}
+
+function buildWorkerProxyUrl(
+	proxyOrigin: string,
+	targetUri: string,
+	referer: string,
+	origin?: string
+): string {
+	let qs = `${proxyOrigin}/proxy?url=${encodeURIComponent(targetUri)}`
+	if (referer) qs += `&ref=${encodeURIComponent(referer)}`
+	if (origin) qs += `&origin=${encodeURIComponent(origin)}`
+	return qs
 }
 
 /**
@@ -110,7 +180,8 @@ function rewriteHlsManifest(
 	manifestText: string,
 	manifestUrl: string,
 	proxyOrigin: string,
-	referer: string
+	referer: string,
+	origin?: string
 ): string {
 	const lines = manifestText.split('\n')
 	const rewrittenLines: string[] = []
@@ -118,35 +189,28 @@ function rewriteHlsManifest(
 	const buildProxyUrl = (targetUri: string) => {
 		try {
 			const resolved = new URL(targetUri, manifestUrl).toString()
-			return `${proxyOrigin}/proxy?url=${encodeURIComponent(resolved)}&ref=${encodeURIComponent(referer)}`
+			return buildWorkerProxyUrl(proxyOrigin, resolved, referer, origin)
 		} catch {
 			return targetUri
 		}
 	}
 
-	for (let line of lines) {
+	for (const rawLine of lines) {
+		const line = rawLine.replace(/\r$/, '')
 		const trimmed = line.trim()
 		if (!trimmed) {
-			rewrittenLines.push(line)
+			rewrittenLines.push('')
 			continue
 		}
 
 		if (trimmed.startsWith('#')) {
-			// Rewrite URIs in tags like #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA
-			if (
-				trimmed.startsWith('#EXT-X-KEY') ||
-				trimmed.startsWith('#EXT-X-MAP') ||
-				trimmed.startsWith('#EXT-X-MEDIA')
-			) {
-				const replaced = line.replace(/URI="([^"]+)"/g, (_, uri) => {
-					return `URI="${buildProxyUrl(uri)}"`
-				})
+			if (trimmed.includes('URI="')) {
+				const replaced = line.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${buildProxyUrl(uri)}"`)
 				rewrittenLines.push(replaced)
 			} else {
 				rewrittenLines.push(line)
 			}
 		} else {
-			// Non-comment lines are segment URIs or sub-playlists
 			rewrittenLines.push(buildProxyUrl(trimmed))
 		}
 	}
@@ -206,20 +270,44 @@ function rewriteDashManifest(
 async function handleStreamProxy(
 	c: any,
 	targetUrl: string,
-	referer: string
+	explicitReferer?: string,
+	explicitOrigin?: string,
+	explicitCookie?: string
 ) {
-	let originHeader = ''
+	let targetParsed: URL
 	try {
-		originHeader = new URL(referer).origin
+		targetParsed = new URL(targetUrl)
 	} catch {
-		originHeader = 'https://nonton.blog'
+		return c.json({ error: 'Bad Request', message: 'Invalid target URL' }, 400, CORS_HEADERS)
 	}
 
-	// Setup headers to fetch target CDN
+	if ((targetParsed.protocol !== 'http:' && targetParsed.protocol !== 'https:') || isBlockedPrivateHost(targetParsed.hostname)) {
+		return c.json({ error: 'Forbidden', message: 'Disallowed target URL' }, 403, CORS_HEADERS)
+	}
+
+	const host = targetParsed.hostname.toLowerCase()
+	const animeIn = isAnimeInHost(host)
+	const vidrift = isVidriftHost(host)
+
+	const effectiveReferer = animeIn
+		? 'https://animein.net/'
+		: vidrift
+			? 'https://embed.vidrift.net/'
+			: explicitReferer || c.env?.DEFAULT_REFERER || `${targetParsed.origin}/`
+
+	const effectiveUa = animeIn
+		? 'okhttp/4.12.0'
+		: vidrift
+			? 'curl/8.5.0'
+			: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+
 	const fetchHeaders: Record<string, string> = {
-		'Referer': referer,
-		'Origin': originHeader,
-		'User-Agent': c.req.header('User-Agent') || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+		'Referer': effectiveReferer,
+		'User-Agent': effectiveUa,
+	}
+
+	if (explicitOrigin) {
+		fetchHeaders['Origin'] = explicitOrigin
 	}
 
 	// Forward video seeking Range header
@@ -228,10 +316,9 @@ async function handleStreamProxy(
 		fetchHeaders['Range'] = rangeHeader
 	}
 
-	// Forward client Cookie if any
-	const clientCookie = c.req.header('Cookie') || c.req.header('cookie')
-	if (clientCookie) {
-		fetchHeaders['Cookie'] = clientCookie
+	// Only forward upstream cookie when explicitly requested via proxy query
+	if (explicitCookie) {
+		fetchHeaders['Cookie'] = explicitCookie
 	}
 
 	try {
@@ -241,31 +328,41 @@ async function handleStreamProxy(
 			redirect: 'follow'
 		})
 
+		const finalUrl = response.url || targetUrl
 		const contentType = (response.headers.get('content-type') || '').toLowerCase()
-		const urlLower = targetUrl.toLowerCase()
+		const urlLower = finalUrl.toLowerCase()
 		const isHls = contentType.includes('mpegurl') || contentType.includes('application/x-mpegurl') || urlLower.includes('.m3u8')
 		const isDash = contentType.includes('dash+xml') || urlLower.includes('.mpd')
 
 		const proxyOrigin = new URL(c.req.url).origin
 
-		// Rewrite HLS manifest
-		if (isHls && response.ok) {
+		// Rewrite HLS manifest on GET
+		if (c.req.method !== 'HEAD' && isHls && response.ok) {
 			const text = await response.text()
-			const rewritten = rewriteHlsManifest(text, targetUrl, proxyOrigin, referer)
-			return new Response(rewritten, {
+			if (text.trimStart().startsWith('#EXTM3U')) {
+				const rewritten = rewriteHlsManifest(text, finalUrl, proxyOrigin, effectiveReferer, explicitOrigin)
+				return new Response(rewritten, {
+					status: response.status,
+					headers: {
+						...CORS_HEADERS,
+						'Content-Type': 'application/vnd.apple.mpegurl',
+						'Cache-Control': 'no-cache, no-store, must-revalidate',
+					}
+				})
+			}
+			return new Response(text, {
 				status: response.status,
 				headers: {
 					...CORS_HEADERS,
-					'Content-Type': 'application/vnd.apple.mpegurl',
-					'Cache-Control': 'no-cache, no-store, must-revalidate',
+					'Content-Type': contentType || 'text/plain; charset=utf-8',
 				}
 			})
 		}
 
-		// Rewrite DASH manifest
-		if (isDash && response.ok) {
+		// Rewrite DASH manifest on GET
+		if (c.req.method !== 'HEAD' && isDash && response.ok) {
 			const text = await response.text()
-			const rewritten = rewriteDashManifest(text, targetUrl, proxyOrigin, referer)
+			const rewritten = rewriteDashManifest(text, finalUrl, proxyOrigin, effectiveReferer)
 			return new Response(rewritten, {
 				status: response.status,
 				headers: {
@@ -322,62 +419,54 @@ app.options('*', (c) => {
 	})
 })
 
-/**
- * Main proxy route:
- * - Query format: /?url=https://cdn.anime.net/video.mp4
- * - Handles typo: ?url?=...
- */
-app.get('/', async (c) => {
-	let targetUrl = c.req.query('url')
-	if (!targetUrl) {
-		const rawQuery = new URL(c.req.url).search
-		const match = rawQuery.match(/[?&]url\??=([^&]+)/)
-		if (match && match[1]) {
-			targetUrl = decodeURIComponent(match[1])
-		}
+function extractRawQueryParam(reqUrl: string, key: string): string | undefined {
+	const qIdx = reqUrl.indexOf('?')
+	if (qIdx < 0) return undefined
+	const query = reqUrl.slice(qIdx + 1)
+	const re = new RegExp(`(?:^|&)${key}\\??=([^&]*)`, 'i')
+	const m = query.match(re)
+	if (!m || !m[1]) return undefined
+	try {
+		return decodeURIComponent(m[1])
+	} catch {
+		return m[1]
 	}
+}
 
-	if (!targetUrl) {
+function handleQueryProxy(c: any) {
+	const rawTarget = c.req.query('url') || extractRawQueryParam(c.req.url, 'url')
+	if (!rawTarget) {
 		return c.json({
 			error: 'Bad Request',
 			message: 'Parameter "url" wajib diisi. Contoh: /?url=https://cdn.anime.net/stream.m3u8'
 		}, 400, CORS_HEADERS)
 	}
 
-	const parsed = cleanTargetUrlAndExtractParams(targetUrl)
-	const referer = c.req.query('referer') || c.req.query('ref') || parsed.ref || c.env?.DEFAULT_REFERER || 'https://nonton.blog/'
+	const parsed = cleanTargetUrlAndExtractParams(rawTarget)
+	const referer = c.req.query('referer') || c.req.query('ref') || parsed.ref
+	const origin = c.req.query('origin') || parsed.origin
+	const cookie = c.req.query('cookie') || parsed.cookie
 
-	return handleStreamProxy(c, parsed.cleanUrl, referer)
-})
-
-app.get('/proxy', async (c) => {
-	let targetUrl = c.req.query('url')
-	if (!targetUrl) {
-		return c.json({
-			error: 'Bad Request',
-			message: 'Parameter "url" wajib diisi.'
-		}, 400, CORS_HEADERS)
-	}
-
-	const parsed = cleanTargetUrlAndExtractParams(targetUrl)
-	const referer = c.req.query('referer') || c.req.query('ref') || parsed.ref || c.env?.DEFAULT_REFERER || 'https://nonton.blog/'
-
-	return handleStreamProxy(c, parsed.cleanUrl, referer)
-})
+	return handleStreamProxy(c, parsed.cleanUrl, referer, origin, cookie)
+}
 
 /**
- * DASH segment route: /dash/:refB64/*
+ * Main proxy route:
+ * - Query format: /?url=https://cdn.anime.net/video.mp4
+ * - Handles typo: ?url?=...
  */
-app.get('/dash/:refB64/*', async (c) => {
-	const refB64 = c.req.param('refB64')
-	let referer = 'https://nonton.blog/'
+app.get('/', handleQueryProxy)
+app.get('/proxy', handleQueryProxy)
+
+function handleDashSegmentRoute(c: any, prefix: string, refB64: string) {
+	let referer: string | undefined
 	try {
 		referer = Buffer.from(refB64, 'base64url').toString('utf8')
 	} catch {}
 
-	const path = new URL(c.req.url).pathname
-	const prefix = `/dash/${refB64}/`
-	let targetRaw = path.substring(path.indexOf(prefix) + prefix.length)
+	const u = new URL(c.req.url)
+	const rawPathWithQuery = u.pathname + u.search
+	const targetRaw = rawPathWithQuery.substring(rawPathWithQuery.indexOf(prefix) + prefix.length)
 	if (!targetRaw) {
 		return c.json({ error: 'Target URL missing' }, 400, CORS_HEADERS)
 	}
@@ -392,36 +481,23 @@ app.get('/dash/:refB64/*', async (c) => {
 	}
 
 	return handleStreamProxy(c, targetUrl, referer)
+}
+
+/**
+ * DASH segment route: /dash/:refB64/*
+ */
+app.get('/dash/:refB64/*', (c) => {
+	const refB64 = c.req.param('refB64')
+	return handleDashSegmentRoute(c, `/dash/${refB64}/`, refB64)
 })
 
 /**
  * Legacy DASH segment route with token parameter: /dash/:tokB64/:refB64/*
  */
-app.get('/dash/:tokB64/:refB64/*', async (c) => {
-	const refB64 = c.req.param('refB64')
-	let referer = 'https://nonton.blog/'
-	try {
-		referer = Buffer.from(refB64, 'base64url').toString('utf8')
-	} catch {}
-
-	const path = new URL(c.req.url).pathname
+app.get('/dash/:tokB64/:refB64/*', (c) => {
 	const tokB64 = c.req.param('tokB64')
-	const prefix = `/dash/${tokB64}/${refB64}/`
-	let targetRaw = path.substring(path.indexOf(prefix) + prefix.length)
-	if (!targetRaw) {
-		return c.json({ error: 'Target URL missing' }, 400, CORS_HEADERS)
-	}
-
-	let targetUrl = targetRaw
-	try {
-		targetUrl = decodeURIComponent(targetRaw)
-	} catch {}
-
-	if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
-		targetUrl = 'https://' + targetUrl
-	}
-
-	return handleStreamProxy(c, targetUrl, referer)
+	const refB64 = c.req.param('refB64')
+	return handleDashSegmentRoute(c, `/dash/${tokB64}/${refB64}/`, refB64)
 })
 
 /**
