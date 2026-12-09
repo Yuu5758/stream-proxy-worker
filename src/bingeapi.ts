@@ -22,6 +22,18 @@ import { Hono } from 'hono'
  *        Forward method + headers + body to bingeapi.st and return the
  *        response as-is (still {"enc": "..."} — the browser decrypts it;
  *        this router NEVER sees or needs the decryption secret).
+ *   - GET  /bingeapi/ticket
+ *        Return the currently stored shared ticket (or an error if none
+ *        is stored / it expired). The player auto-fetches this on play,
+ *        so visitors never touch Turnstile or a ticket URL.
+ *   - POST /bingeapi/ticket {ticket, secret}
+ *        Store a fresh ticket (owner only; secret must match the
+ *        BB_ADMIN_SECRET Worker Secret). The owner harvests the ticket
+ *        from their own BingeAPI tab (bookmarklet) and posts it here;
+ *        it stays valid ~6h (sessionTtl) and is shared by all visitors.
+ *        KV binding: BB_TICKET_KV (see wrangler.jsonc). If KV is not
+ *        bound yet, both endpoints return a clear "not configured"
+ *        error instead of crashing.
  *   - GET  /bingeapi/seg/?u=<encoded upstream URL>
  *        OPTIONAL segment proxy, OFF by default (ENABLE_SEG_PROXY = false).
  *        Only enable it if direct segment fetches fail in the browser
@@ -61,7 +73,12 @@ const BROWSER_UA =
 	'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
 	'(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 
-export const bingeapi = new Hono()
+type BingeApiBindings = {
+	BB_TICKET_KV?: KVNamespace
+	BB_ADMIN_SECRET?: string
+}
+
+export const bingeapi = new Hono<{ Bindings: BingeApiBindings }>()
 
 // ---------------------------------------------------------------------------
 // Embed URL + config parsing
@@ -295,6 +312,127 @@ bingeapi.get('/bingeapi/seg/', async (c) => {
 		if (v) outHeaders.set(name, v)
 	}
 	return new Response(res.body, { status: res.status, headers: outHeaders })
+})
+
+// ---------------------------------------------------------------------------
+// Shared ticket store (KV) — auto-fetch on play
+// ---------------------------------------------------------------------------
+// Turnstile is domain-locked to bingeapi.st (error 110200), so the player
+// can never solve it off-origin. Instead the owner harvests ONE ticket
+// from their own BingeAPI tab (bookmarklet) and stores it here; the player
+// auto-fetches it on play. The ticket is a session secret (~6h); the HLS
+// URLs are still bound per-visitor because the relay forwards each
+// visitor's IP (X-Forwarded-For) on resolve.
+const TICKET_KV_KEY = 'current'
+const TICKET_DEFAULT_TTL_S = 21600 // 6h, matches BingeAPI sessionTtl
+
+function ticketStore(c: any): KVNamespace | null {
+	return (c.env && c.env.BB_TICKET_KV) || null
+}
+
+bingeapi.get('/bingeapi/ticket', async (c) => {
+	const kv = ticketStore(c)
+	if (!kv) {
+		return c.json(
+			{
+				ok: false,
+				error: 'ticket store not configured',
+				hint: 'Bind a KV namespace as BB_TICKET_KV in wrangler.jsonc.',
+			},
+			503
+		)
+	}
+	let raw: string | null = null
+	try {
+		raw = await kv.get(TICKET_KV_KEY)
+	} catch (e: any) {
+		return c.json({ ok: false, error: 'ticket store read failed: ' + (e && e.message) }, 502)
+	}
+	if (!raw) {
+		return c.json(
+			{
+				ok: false,
+				error: 'no ticket stored',
+				hint: 'The owner needs to refresh the ticket from their BingeAPI tab (bookmarklet).',
+			},
+			404
+		)
+	}
+	let rec: any
+	try {
+		rec = JSON.parse(raw)
+	} catch {
+		return c.json({ ok: false, error: 'stored ticket is corrupt' }, 502)
+	}
+	const ttl = rec.sessionTtl || TICKET_DEFAULT_TTL_S
+	const expiresAt = (rec.updatedAt || 0) + ttl * 1000
+	if (!rec.ticket || Date.now() >= expiresAt) {
+		return c.json(
+			{
+				ok: false,
+				error: 'ticket expired',
+				hint: 'The owner needs to refresh the ticket from their BingeAPI tab (bookmarklet).',
+				expiresAt,
+			},
+			410
+		)
+	}
+	return c.json({ ok: true, ticket: rec.ticket, updatedAt: rec.updatedAt, expiresAt })
+})
+
+bingeapi.post('/bingeapi/ticket', async (c) => {
+	const kv = ticketStore(c)
+	if (!kv) {
+		return c.json(
+			{
+				ok: false,
+				error: 'ticket store not configured',
+				hint: 'Bind a KV namespace as BB_TICKET_KV in wrangler.jsonc.',
+			},
+			503
+		)
+	}
+	const adminSecret = c.env && c.env.BB_ADMIN_SECRET
+	if (!adminSecret) {
+		return c.json(
+			{
+				ok: false,
+				error: 'admin secret not configured',
+				hint: 'Set BB_ADMIN_SECRET as a Worker Secret in the Cloudflare dashboard.',
+			},
+			503
+		)
+	}
+	let body: any
+	try {
+		body = await c.req.json()
+	} catch {
+		return c.json({ ok: false, error: 'invalid JSON body' }, 400)
+	}
+	if (body.secret !== adminSecret) {
+		return c.json({ ok: false, error: 'wrong admin secret' }, 403)
+	}
+	const ticket = body.ticket
+	if (
+		typeof ticket !== 'string' ||
+		ticket.length < 100 ||
+		ticket.length > 200 ||
+		!/^[A-Za-z0-9_-]+$/.test(ticket)
+	) {
+		return c.json(
+			{ ok: false, error: 'ticket looks invalid (expected a 167-char session ticket)' },
+			400
+		)
+	}
+	const sessionTtl = Number(body.sessionTtl) || TICKET_DEFAULT_TTL_S
+	const updatedAt = Date.now()
+	const rec = { ticket, updatedAt, sessionTtl }
+	try {
+		await kv.put(TICKET_KV_KEY, JSON.stringify(rec))
+	} catch (e: any) {
+		return c.json({ ok: false, error: 'ticket store write failed: ' + (e && e.message) }, 502)
+	}
+	return c.json({ ok: true, updatedAt, expiresAt: updatedAt + sessionTtl * 1000 })
 })
 
 bingeapi.get('/bingeapi/health', (c) => {
