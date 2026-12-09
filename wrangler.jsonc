@@ -6,6 +6,9 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  "kv_namespaces": [
+    { "binding": "BB_TICKET_KV", "id": "919127f2b7244fcc8969effff4ee9f15" }
+  ],
   "vars": {
     "BACKEND_VERIFY_URL": "https://nonton.blog/api/auth/verify-cookie",
     "DEFAULT_REFERER": "https://nonton.blog/"
