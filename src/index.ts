@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { Buffer } from 'node:buffer'
+import { bingeapi } from './bingeapi'
 
 type Bindings = {
 	DEFAULT_REFERER?: string
@@ -523,6 +524,15 @@ app.get('/stream/:stream_key', async (c) => {
 		}, 400, CORS_HEADERS)
 	}
 })
+
+/**
+ * BingeAPI relay routes (self-host player): /bingeapi/challenge,
+ * /bingeapi/bootstrap, /bingeapi/api/player/* (+ bare /api/player/*),
+ * /bingeapi/seg/ (off by default), /bingeapi/health.
+ * Mounted before the catch-all so the relay paths are reachable.
+ * See src/bingeapi.ts — the global CORS middleware above applies here too.
+ */
+app.route('/', bingeapi)
 
 app.all('*', (c) => {
 	return c.text('Not Found', 404, CORS_HEADERS)
