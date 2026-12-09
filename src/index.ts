@@ -22,7 +22,7 @@ app.use(
 	cors({
 		origin: (origin) => origin || '*',
 		allowMethods: ['GET', 'HEAD', 'POST', 'OPTIONS'],
-		allowHeaders: ['Range', 'Authorization', 'Cookie', 'Content-Type', 'X-Requested-With', 'Origin', 'Accept'],
+		allowHeaders: ['Range', 'Authorization', 'Cookie', 'Content-Type', 'X-Requested-With', 'Origin', 'Accept', 'X-BB-Player', 'X-BB-Ticket'],
 		exposeHeaders: ['Content-Length', 'Content-Range', 'Accept-Ranges', 'Content-Type'],
 		maxAge: 86400,
 	})
